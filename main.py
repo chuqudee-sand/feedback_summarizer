@@ -36,7 +36,14 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")  # console.groq.com → API Keys
 # Model IDs are overridable from Render env vars, so when a provider retires a
 # model (as Groq did with llama3-70b-8192) you change a variable instead of code.
 HF_MODEL   = os.getenv("HF_MODEL",   "meta-llama/Llama-3.1-8B-Instruct")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+# Groq models are tried in order until one works. Comma-separated, so when Groq retires a
+# model you can fix it from the Render dashboard without touching code. The old
+# single-value GROQ_MODEL variable is still honoured if you set it.
+GROQ_MODELS = [
+    m.strip()
+    for m in os.getenv("GROQ_MODELS", os.getenv("GROQ_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b")).split(",")
+    if m.strip()
+]
 
 ZOOM_ACCOUNT_ID    = os.getenv("ZOOM_ACCOUNT_ID")
 ZOOM_CLIENT_ID     = os.getenv("ZOOM_CLIENT_ID")
@@ -392,51 +399,78 @@ Data to analyze:
 """
 
 
-def _post_chat(url: str, api_key: str, model: str, prompt: str, timeout: int) -> str:
+def _post_chat(url: str, api_key: str, model: str, prompt: str, timeout: int,
+               token_param: str = "max_tokens", extra: Optional[dict] = None) -> str:
     """POST an OpenAI-style chat completion and return the text.
-    On HTTP errors, raises with the provider's own error message (status + body)
-    instead of httpx's generic '400 Bad Request', so failures are diagnosable."""
+    Errors carry the provider's own message (status + body), and an empty reply
+    reports WHY it was empty, so failures are diagnosable from the dashboard."""
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        token_param: 4096,
+        "temperature": 0.3,
+        "stream": False,
+    }
+    payload.update(extra or {})
     response = httpx.post(
         url,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 4096,
-            "temperature": 0.3,
-            "stream": False,
-        },
+        json=payload,
         timeout=timeout,
     )
     if response.status_code >= 400:
         raise RuntimeError(f"HTTP {response.status_code} (model={model}): {response.text[:300]}")
-    message = response.json()["choices"][0]["message"]
+
+    data = response.json()
+    choice = data["choices"][0]
+    message = choice.get("message") or {}
     content = (message.get("content") or "").strip()
     if not content:
-        # Reasoning models can spend the whole budget thinking and return nothing.
-        raise RuntimeError(f"empty reply from model={model} (token budget may be exhausted by reasoning)")
+        usage = data.get("usage") or {}
+        raise RuntimeError(
+            f"empty reply from model={model} (finish_reason={choice.get('finish_reason')}, "
+            f"completion_tokens={usage.get('completion_tokens')}, "
+            f"has_reasoning={bool(message.get('reasoning') or message.get('reasoning_content'))})"
+        )
     return content
 
 
+def call_groq(prompt: str, model: str) -> str:
+    """Groq (OpenAI-compatible) — free tier, no payment method needed."""
+    if not GROQ_API_KEY:
+        raise ValueError("GROQ_API_KEY not set")
+    extra = {}
+    if model.startswith("openai/gpt-oss"):
+        # gpt-oss are reasoning models; at the default effort they can spend their whole
+        # token budget "thinking" and return an empty answer. Low effort avoids that.
+        extra["reasoning_effort"] = "low"
+    return _post_chat("https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, model, prompt,
+                      timeout=45, token_param="max_completion_tokens", extra=extra)
+
+
 def call_huggingface(prompt: str) -> str:
-    """Hugging Face Inference Providers router (OpenAI-compatible).
-    The legacy api-inference.huggingface.co endpoint is decommissioned."""
+    """Hugging Face Inference Providers router. Its free monthly credit is tiny, so this is
+    only a last resort; remove HF_API_KEY from Render to skip it entirely."""
     if not HF_API_KEY:
         raise ValueError("HF_API_KEY not set")
     return _post_chat("https://router.huggingface.co/v1/chat/completions", HF_API_KEY, HF_MODEL, prompt, timeout=60)
 
 
-def call_groq(prompt: str) -> str:
-    """Fallback: Groq (OpenAI-compatible). Fast, free tier."""
-    if not GROQ_API_KEY:
-        raise ValueError("GROQ_API_KEY not set")
-    return _post_chat("https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, GROQ_MODEL, prompt, timeout=30)
-
-
 def generate_summary(prompt: str) -> str:
-    """Try Hugging Face first, fall back to Groq. If BOTH fail, the raised error
-    contains both reasons so the dashboard shows what actually went wrong."""
+    """Try each Groq model in order (free), then Hugging Face as a last resort.
+    If everything fails, the raised error lists every attempt and its reason."""
     errors = []
+
+    if GROQ_API_KEY:
+        for model in GROQ_MODELS:
+            try:
+                print(f"[LLM] Trying Groq ({model})...")
+                result = call_groq(prompt, model)
+                print(f"[LLM] Groq ({model}) responded successfully")
+                return result
+            except Exception as e:
+                print(f"[LLM] Groq ({model}) failed: {e}")
+                errors.append(f"Groq {model}: {e}")
 
     if HF_API_KEY:
         try:
@@ -448,18 +482,8 @@ def generate_summary(prompt: str) -> str:
             print(f"[LLM] Hugging Face failed: {e}")
             errors.append(f"Hugging Face: {e}")
 
-    if GROQ_API_KEY:
-        try:
-            print(f"[LLM] Trying Groq ({GROQ_MODEL})...")
-            result = call_groq(prompt)
-            print("[LLM] Groq responded successfully")
-            return result
-        except Exception as e:
-            print(f"[LLM] Groq failed: {e}")
-            errors.append(f"Groq: {e}")
-
     if not errors:
-        raise ValueError("No LLM provider configured: set HF_API_KEY and/or GROQ_API_KEY on Render")
+        raise ValueError("No LLM provider configured: set GROQ_API_KEY (free) on Render")
     raise RuntimeError(" | ".join(errors))
 
 
