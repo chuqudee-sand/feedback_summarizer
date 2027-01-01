@@ -2,8 +2,9 @@ import os
 import json
 import hashlib
 import hmac
+import random
 import httpx
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import FastAPI, BackgroundTasks, Request, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -394,6 +395,10 @@ Each object must have exactly these keys:
 - "response_count": An integer — number of responses this insight is based on
 - "question_short": A short category label (e.g. "CSAT", "Learning Outcomes", "Improvement", "Positive Feedback")
 
+Each feedback line starts with a label in [brackets] telling you which survey question it answers.
+Base every insight ONLY on the text below; never invent numbers or quotes.
+"response_count" must be the number of the responses shown below that support the insight.
+
 Data to analyze:
 {analysis_input}
 """
@@ -487,49 +492,138 @@ def generate_summary(prompt: str) -> str:
     raise RuntimeError(" | ".join(errors))
 
 
+# Which open-text survey columns feed the summary, with a short label the AI sees.
+# Add a column here (and it is read automatically) when a new open-text question is added.
+OPEN_TEXT_COLUMNS = {
+    "onboarding": {
+        "unclear_aspects_text":     "Unclear at onboarding",
+        "additional_feedback_text": "Additional feedback",
+    },
+    "eop": {
+        "unclear_aspects_text":             "Unclear aspects",
+        "additional_feedback_text":         "Additional feedback",
+        "missing_info_text":                "Missing information",
+        "additional_support_resources_text": "Extra support or resources wanted",
+        "progress_barriers_text":           "What got in the way of progress",
+        "comm_recommendations_text":        "Communication recommendations",
+    },
+}
+
+MAX_PROMPT_CHARS   = 20000   # unchanged budget: keeps token use (and free-tier limits) predictable
+MAX_ONE_RESPONSE   = 600     # a single very long answer cannot crowd out the others
+STALE_BUSY_MINUTES = 5       # a "busy" job older than this is treated as dead and may be restarted
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def fetch_all(table: str, columns: str, filters: dict, gte: Optional[str] = None, lte: Optional[str] = None) -> list:
+    """Read EVERY matching row. The database returns at most 1,000 rows per request,
+    so a plain .execute() silently drops the rest on a big period."""
+    page, start, rows = 1000, 0, []
+    while True:
+        q = supabase.table(table).select(columns).order("created_at")
+        for k, v in filters.items():
+            q = q.eq(k, v)
+        if gte:
+            q = q.gte("created_at", gte)
+        if lte:
+            q = q.lte("created_at", lte)
+        batch = q.range(start, start + page - 1).execute().data or []
+        rows.extend(batch)
+        if len(batch) < page:
+            return rows
+        start += page
+
+
+def collect_open_text(rows: list, columns: dict) -> list:
+    """-> [(month 'YYYY-MM', 'Label: text'), …] for every non-empty open-text answer."""
+    items = []
+    for row in rows:
+        month = str(row.get("created_at") or "")[:7] or "unknown"
+        for col, label in columns.items():
+            text = (row.get(col) or "").strip()
+            if len(text) >= 3:
+                items.append((month, f"[{label}] {text[:MAX_ONE_RESPONSE]}"))
+    return items
+
+
+def sample_evenly(items: list, budget: int, seed: str) -> tuple:
+    """Fit the answers into the character budget WITHOUT favouring the start of the period:
+    every month gets an equal share, and inside a month answers are picked at random
+    (the same pick every time for the same view). Returns (chosen lines, was_sampled)."""
+    total_chars = sum(len(t) + 1 for _, t in items)
+    if total_chars <= budget:
+        return [t for _, t in items], False
+
+    by_month: dict = {}
+    for month, text in items:
+        by_month.setdefault(month, []).append(text)
+    rng = random.Random(seed)
+    per_month = budget // max(1, len(by_month))
+    chosen = []
+    for month in sorted(by_month):
+        pool = by_month[month][:]
+        rng.shuffle(pool)
+        used = 0
+        for text in pool:
+            if used + len(text) + 1 > per_month:
+                continue
+            chosen.append(text)
+            used += len(text) + 1
+    return chosen, True
+
+
+def set_job(job_key: str, status: str, error: Optional[str] = None):
+    try:
+        supabase.table("ai_summary_jobs").update({
+            "status": status, "error_message": error, "updated_at": now_iso(),
+        }).eq("job_key", job_key).execute()
+    except Exception as e:
+        print(f"[{job_key}] could not update job row: {e}")
+
+
 def process_ai_summary(req: SummaryRequest):
     job_key = get_job_key(req)
     try:
-        raw_text = ""
         structured_context = ""
+        raw_lines: list = []
+        total_answers = 0
+        sampled = False
+        enough = True
+        is_event_tab = req.activeTab in ["community", "support"]
 
-        if req.activeTab in ['onboarding', 'eop']:
-            table = 'survey_onboarding' if req.activeTab == 'onboarding' else 'survey_eop'
-            response = supabase.table(table).select("*") \
-                .eq('program', req.program) \
-                .gte('created_at', req.startDate) \
-                .lte('created_at', req.endDate) \
-                .execute()
-            for row in response.data:
-                for col in ['unclear_aspects_text', 'additional_feedback_text',
-                            'missing_info_text', 'additional_support_resources_text']:
-                    if row.get(col):
-                        raw_text += f"Feedback: {row[col]}\n"
+        if req.activeTab in ["onboarding", "eop"]:
+            table = "survey_onboarding" if req.activeTab == "onboarding" else "survey_eop"
+            columns = OPEN_TEXT_COLUMNS[req.activeTab]
+            rows = fetch_all(table, "created_at, " + ", ".join(columns), {"program": req.program},
+                             gte=req.startDate, lte=req.endDate)
+            items = collect_open_text(rows, columns)
+            total_answers = len(items)
+            raw_lines, sampled = sample_evenly(items, MAX_PROMPT_CHARS, job_key)
+            enough = total_answers >= 3
 
-        elif req.activeTab in ['community', 'support']:
-            response = supabase.table('survey_events').select("*") \
-                .eq('program', req.program) \
-                .eq('event_name_date', req.activeEvent) \
-                .execute()
-            rows = response.data or []
+        elif is_event_tab:
+            rows = fetch_all("survey_events", "*", {"program": req.program, "event_name_date": req.activeEvent})
+            total_rows     = len(rows)
+            csat_responses = [r["session_quality_csat"] for r in rows if r.get("session_quality_csat") is not None]
+            csat_total     = len(csat_responses)
+            csat_high      = sum(1 for v in csat_responses if v >= 4)
+            csat_low       = sum(1 for v in csat_responses if v <= 2)
+            csat_pct       = round((csat_high / csat_total * 100), 1) if csat_total else 0
+            avg_csat       = round(sum(csat_responses) / csat_total, 2) if csat_total else 0
 
-            total_rows   = len(rows)
-            csat_responses = [r['session_quality_csat'] for r in rows if r.get('session_quality_csat') is not None]
-            csat_total   = len(csat_responses)
-            csat_high    = sum(1 for v in csat_responses if v >= 4)
-            csat_low     = sum(1 for v in csat_responses if v <= 2)
-            csat_pct     = round((csat_high / csat_total * 100), 1) if csat_total else 0
-            avg_csat     = round(sum(csat_responses) / csat_total, 2) if csat_total else 0
-
-            outcomes_responses = [r['understood_outcomes'] for r in rows if r.get('understood_outcomes') is not None]
+            outcomes_responses = [r["understood_outcomes"] for r in rows if r.get("understood_outcomes") is not None]
             outcomes_total = len(outcomes_responses)
             outcomes_yes   = sum(1 for v in outcomes_responses if v is True)
             outcomes_pct   = round((outcomes_yes / outcomes_total * 100), 1) if outcomes_total else None
 
-            for row in rows:
-                for col in ['improvement_suggestion_text', 'challenging_topic_text']:
-                    if row.get(col):
-                        raw_text += f"Feedback: {row[col]}\n"
+            labels = {"improvement_suggestion_text": "Improvement suggestion", "challenging_topic_text": "Challenging topic"}
+            items = collect_open_text(rows, labels)
+            total_answers = len(items)
+            raw_lines, sampled = sample_evenly(items, 15000, job_key)
+            enough = total_rows > 0   # an event with ratings but no comments still gets a numbers-based summary
 
             structured_context = f"""
 SESSION METRICS SUMMARY ({req.activeEvent}):
@@ -541,66 +635,86 @@ SESSION METRICS SUMMARY ({req.activeEvent}):
 """
             if outcomes_pct is not None:
                 structured_context += f"- Understood learning outcomes: {outcomes_yes}/{outcomes_total} ({outcomes_pct}%)\n"
-            if raw_text.strip():
-                structured_context += f"\nOPEN-ENDED FEEDBACK RESPONSES:\n{raw_text[:15000]}"
 
-        if not structured_context.strip() and len(raw_text.strip()) < 10:
-            print(f"[{job_key}] Not enough data found.")
-            supabase.table("ai_summary_jobs").update({
-                "status": "failed",
-                "error_message": "Not enough learner feedback data found for this period."
-            }).eq("job_key", job_key).execute()
+        # Not enough to summarise -> friendly message (the dashboard shows this one calmly, not as an error)
+        if not enough:
+            print(f"[{job_key}] Not enough data found ({total_answers} written answers).")
+            set_job(job_key, "failed", "Not enough written learner feedback found for this period.")
             return
 
-        analysis_input = structured_context if req.activeTab in ['community', 'support'] else raw_text[:20000]
-        prompt = PROMPT_TEMPLATE.format(analysis_input=analysis_input)
-        response_text = generate_summary(prompt)
-        if '```' in response_text:
-            response_text = response_text.replace('```json', '').replace('```', '').strip()
-        json_start    = response_text.find('[')
-        json_end      = response_text.rfind(']') + 1
+        note = ""
+        if sampled:
+            note = (f"NOTE: {total_answers} written answers exist for this period. The {len(raw_lines)} below are a "
+                    f"representative sample, spread evenly across the months.\n\n")
+        body = note + "\n".join(raw_lines)
+        analysis_input = (structured_context + ("\nOPEN-ENDED FEEDBACK RESPONSES:\n" + body if raw_lines else "")) if is_event_tab else body
+
+        response_text = generate_summary(PROMPT_TEMPLATE.format(analysis_input=analysis_input))
+        if "```" in response_text:
+            response_text = response_text.replace("```json", "").replace("```", "").strip()
+        json_start    = response_text.find("[")
+        json_end      = response_text.rfind("]") + 1
         parsed_themes = json.loads(response_text[json_start:json_end])
+
+        # When we only showed the AI a sample, scale its counts back up to the whole period.
+        scale = (total_answers / len(raw_lines)) if (sampled and raw_lines) else 1.0
 
         insert_rows = []
         for theme in parsed_themes:
+            try:
+                count = int(theme.get("response_count", 1))
+            except (TypeError, ValueError):
+                count = 1
             insert_rows.append({
                 "program":         req.program,
                 "tab_name":        req.activeTab,
                 "question_short":  theme.get("question_short", "General Feedback"),
                 "theme_title":     theme.get("theme_title"),
-                "response_count":  theme.get("response_count", 1),
+                "response_count":  min(total_answers, max(1, round(count * scale))) if total_answers else max(1, count),
                 "summary_text":    theme.get("summary_text"),
                 "report_period":   req.reportPeriod,
-                "event_name_date": req.activeEvent if req.activeTab in ['community', 'support'] else None,
+                "event_name_date": req.activeEvent if is_event_tab else None,
             })
+        if not insert_rows:
+            raise ValueError("The AI returned no themes.")
 
+        # Replace the previous summary for THIS view (re-running used to pile up duplicates).
+        old = supabase.table("ai_thematic_summaries").delete() \
+            .eq("program", req.program).eq("tab_name", req.activeTab)
+        old = old.eq("event_name_date", req.activeEvent) if is_event_tab else old.eq("report_period", req.reportPeriod)
+        old.execute()
         supabase.table("ai_thematic_summaries").insert(insert_rows).execute()
-        supabase.table("ai_summary_jobs").update({
-            "status": "done", "error_message": None
-        }).eq("job_key", job_key).execute()
-        print(f"[{job_key}] ✅ Summary saved.")
+        set_job(job_key, "done", None)
+        print(f"[{job_key}] ✅ Summary saved ({len(raw_lines)} of {total_answers} answers read).")
 
     except Exception as e:
         print(f"[{job_key}] ❌ Error: {e}")
-        try:
-            supabase.table("ai_summary_jobs").update({
-                "status": "failed", "error_message": str(e)
-            }).eq("job_key", job_key).execute()
-        except Exception:
-            pass
+        set_job(job_key, "failed", str(e)[:900])
 
 
 @app.post("/summarize", dependencies=[Depends(require_internal_secret)])
 async def trigger_summary(req: SummaryRequest, background_tasks: BackgroundTasks):
     job_key = get_job_key(req)
+
+    # Double-click / two people at once: don't start a second copy of a job that is already running.
+    existing = supabase.table("ai_summary_jobs").select("status, updated_at").eq("job_key", job_key).limit(1).execute().data
+    if existing and existing[0].get("status") == "busy":
+        try:
+            updated = datetime.fromisoformat(str(existing[0]["updated_at"]).replace("Z", "+00:00"))
+            if datetime.now(timezone.utc) - updated < timedelta(minutes=STALE_BUSY_MINUTES):
+                return {"status": "already_running", "message": "A summary for this view is already being written."}
+        except Exception:
+            pass  # unreadable timestamp -> treat as stale and restart
+
     supabase.table("ai_summary_jobs").upsert({
         "job_key":         job_key,
         "program":         req.program,
         "tab_name":        req.activeTab,
         "report_period":   req.reportPeriod,
-        "event_name_date": req.activeEvent if req.activeTab in ['community', 'support'] else None,
+        "event_name_date": req.activeEvent if req.activeTab in ["community", "support"] else None,
         "status":          "busy",
         "error_message":   None,
+        "updated_at":      now_iso(),
     }, on_conflict="job_key").execute()
     background_tasks.add_task(process_ai_summary, req)
     return {"status": "processing", "message": "AI is reading and summarising feedback in the background."}
