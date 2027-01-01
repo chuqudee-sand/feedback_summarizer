@@ -1,0 +1,72 @@
+# Scheduled jobs for the ALX Feedback Engine backend (runs on GitHub, free).
+#
+#   Every hour    -> asks the Render service to collect Zoom attendance/poll data
+#   Every Monday  -> asks the Render service to write this week's "Learner voices" headlines
+#
+# Setup (once): GitHub repo -> Settings -> Secrets and variables -> Actions -> New repository secret
+#   Name:   INTERNAL_API_SECRET
+#   Value:  the same value as INTERNAL_API_SECRET on Render
+#
+# You can also run either job by hand: Actions tab -> "Scheduled jobs" -> Run workflow.
+
+name: Scheduled jobs
+
+on:
+  schedule:
+    - cron: "7 * * * *"      # hourly, at 7 minutes past (off the busy :00 mark)
+    - cron: "0 7 * * 1"      # Mondays 07:00 UTC = 08:00 in Lagos
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Which job to run"
+        type: choice
+        default: zoom
+        options:
+          - zoom
+          - headlines
+          - headlines-force   # rewrite this week's headlines even if they already exist
+
+permissions:
+  contents: read
+
+env:
+  RENDER_URL: https://feedback-summarizer-kkds.onrender.com
+
+jobs:
+  zoom:
+    name: Collect Zoom data
+    if: github.event_name == 'schedule' && github.event.schedule == '7 * * * *' || github.event.inputs.job == 'zoom'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: { group: zoom, cancel-in-progress: false }
+    steps:
+      - name: Call /collect-zoom-data
+        env:
+          SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+        run: |
+          test -n "$SECRET" || { echo "INTERNAL_API_SECRET is not set as a repository secret"; exit 1; }
+          # Render's free plan sleeps when idle and can take ~1 minute to wake up, so retry patiently.
+          curl --fail-with-body --silent --show-error \
+            --retry 6 --retry-delay 30 --retry-all-errors --max-time 120 \
+            -H "X-API-Secret: $SECRET" \
+            "$RENDER_URL/collect-zoom-data"
+          echo
+
+  headlines:
+    name: Weekly learner headlines
+    if: github.event_name == 'schedule' && github.event.schedule == '0 7 * * 1' || startsWith(github.event.inputs.job, 'headlines')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: { group: headlines, cancel-in-progress: false }
+    steps:
+      - name: Call /generate-headlines
+        env:
+          SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+          FORCE: ${{ github.event.inputs.job == 'headlines-force' && 'true' || 'false' }}
+        run: |
+          test -n "$SECRET" || { echo "INTERNAL_API_SECRET is not set as a repository secret"; exit 1; }
+          curl --fail-with-body --silent --show-error -X POST \
+            --retry 6 --retry-delay 30 --retry-all-errors --max-time 120 \
+            -H "X-API-Secret: $SECRET" \
+            "$RENDER_URL/generate-headlines?force=$FORCE"
+          echo
