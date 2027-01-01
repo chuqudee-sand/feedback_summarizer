@@ -721,6 +721,159 @@ async def trigger_summary(req: SummaryRequest, background_tasks: BackgroundTasks
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  SECTION 3b — WEEKLY "LEARNER FEEDBACK HEADLINES" (the news ticker)
+# ══════════════════════════════════════════════════════════════════════════════
+# Once a week (GitHub Actions calls /generate-headlines) we read a SMALL random sample of
+# recent written answers per program and ask the AI for 2 short headlines. That is about
+# 12 answers x 12 programs, so the cost stays tiny. Teams still get their own full,
+# monthly summaries from the dashboard's Summarize button.
+
+HEADLINE_PROGRAMS = [
+    "AiCE", "Virtual Assistant", "Professional Foundations", "Data Analytics", "Content Creation",
+    "Graphic Design", "Freelancer Academy", "Founder Academy", "Data Science", "Data Engineering",
+    "Cyber Security", "Software Engineering",
+]
+HEADLINE_SAMPLE_SIZE = 12      # answers shown to the AI per program
+HEADLINE_MIN_ANSWERS = 3       # fewer usable answers than this -> that program is skipped this week
+HEADLINE_MAX_CHARS   = 150     # a headline longer than this is rejected (it would not fit the ticker)
+HEADLINE_ANSWER_CHARS = 300
+
+HEADLINE_PROMPT = """You write the "Learner Feedback headlines" for a news ticker that staff see on the
+ALX Africa feedback dashboard. Below are {n} recent written answers from learners of the {program} program.
+
+Write exactly 2 headlines describing what learners are experiencing or saying right now.
+
+Rules:
+- Each headline is ONE short sentence, at most 110 characters, in plain professional English.
+- Base them ONLY on the answers below. Never invent numbers, quotes or facts.
+- Describe a pattern that appears in more than one answer where possible; do not single out one learner.
+- Never include names, emails, phone numbers or links.
+- Balanced tone: report praise and problems honestly, with no exaggeration.
+
+Return STRICTLY a JSON array of 2 strings. No markdown, no backticks, no other text.
+
+Learner answers:
+{answers}
+"""
+
+def scrub_personal(text: str) -> str:
+    """Remove emails, links and phone-like numbers before anything is sent to the AI."""
+    import re
+    text = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "[email]", text)
+    text = re.sub(r"https?://\S+|www\.\S+", "[link]", text)
+    text = re.sub(r"\+?\d[\d\s().-]{7,}\d", "[number]", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def week_start_utc(now: Optional[datetime] = None) -> str:
+    """Monday of the current week (UTC) as YYYY-MM-DD."""
+    now = now or datetime.now(timezone.utc)
+    return (now - timedelta(days=now.weekday())).date().isoformat()
+
+
+def recent_answers_for_program(program: str, days: int) -> dict:
+    """-> {"onboarding": [text, ...], "eop": [text, ...]} of usable written answers from the last `days`."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    out = {}
+    for tab, table in (("onboarding", "survey_onboarding"), ("eop", "survey_eop")):
+        columns = OPEN_TEXT_COLUMNS[tab]
+        rows = fetch_all(table, "created_at, " + ", ".join(columns), {"program": program}, gte=since)
+        texts = []
+        for _month, line in collect_open_text(rows, columns):
+            clean = scrub_personal(line)[:HEADLINE_ANSWER_CHARS]
+            if len(clean) >= 25:   # "ok", "none", "good" say nothing
+                texts.append(clean)
+        out[tab] = texts
+    return out
+
+
+def pick_headline_sample(answers: dict, seed: str) -> list:
+    """Up to HEADLINE_SAMPLE_SIZE answers, half from each survey where possible, picked at random
+    (the same pick if the job is re-run the same week)."""
+    rng = random.Random(seed)
+    half = HEADLINE_SAMPLE_SIZE // 2
+    pools = {k: rng.sample(v, len(v)) for k, v in answers.items()}
+    chosen = []
+    for k in pools:
+        chosen += pools[k][:half]
+    leftovers = [t for k in pools for t in pools[k][half:]]
+    rng.shuffle(leftovers)
+    chosen += leftovers[: HEADLINE_SAMPLE_SIZE - len(chosen)]
+    rng.shuffle(chosen)
+    return chosen
+
+
+def parse_headlines(reply: str) -> list:
+    text = reply.replace("```json", "").replace("```", "").strip()
+    start, end = text.find("["), text.rfind("]") + 1
+    items = json.loads(text[start:end])
+    out = []
+    for h in items:
+        if isinstance(h, str):
+            h = h.strip().strip('"').strip()
+            if 15 <= len(h) <= HEADLINE_MAX_CHARS:
+                out.append(h)
+    return out[:3]
+
+
+def generate_headlines_for_program(program: str, week_start: str, force: bool = False) -> str:
+    """Returns 'done', 'skipped-exists', 'skipped-no-data' or 'failed: ...'."""
+    try:
+        if not force:
+            have = supabase.table("weekly_headlines").select("id").eq("week_start", week_start).eq("program", program).limit(1).execute().data
+            if have:
+                return "skipped-exists"
+
+        answers = recent_answers_for_program(program, 30)
+        if sum(len(v) for v in answers.values()) < HEADLINE_SAMPLE_SIZE // 2:
+            answers = recent_answers_for_program(program, 90)   # quiet month: look a little further back
+        usable = sum(len(v) for v in answers.values())
+        if usable < HEADLINE_MIN_ANSWERS:
+            print(f"[Headlines] {program}: only {usable} usable answers - skipped")
+            return "skipped-no-data"
+
+        sample = pick_headline_sample(answers, f"{program}|{week_start}")
+        prompt = HEADLINE_PROMPT.format(
+            n=len(sample), program=program, answers="\n".join(f"- {t}" for t in sample))
+        headlines = parse_headlines(generate_summary(prompt))
+        if not headlines:
+            return "failed: the AI returned no usable headline"
+
+        supabase.table("weekly_headlines").delete().eq("week_start", week_start).eq("program", program).execute()
+        supabase.table("weekly_headlines").insert([
+            {"week_start": week_start, "program": program, "headline": h, "sample_size": len(sample)}
+            for h in headlines
+        ]).execute()
+        print(f"[Headlines] {program}: {len(headlines)} headline(s) saved from {len(sample)} answers")
+        return "done"
+    except Exception as e:
+        print(f"[Headlines] {program} failed: {e}")
+        return f"failed: {str(e)[:200]}"
+
+
+def run_headline_job(programs: list, week_start: str, force: bool):
+    import time
+    results = {}
+    for i, program in enumerate(programs):
+        results[program] = generate_headlines_for_program(program, week_start, force)
+        if results[program] == "done" and i < len(programs) - 1:
+            time.sleep(3)   # be gentle with the free AI tier's per-minute limits
+    print(f"[Headlines] week {week_start} finished: {results}")
+
+
+@app.post("/generate-headlines", dependencies=[Depends(require_internal_secret)])
+async def generate_headlines(background_tasks: BackgroundTasks, force: bool = False, program: Optional[str] = None):
+    """Called once a week by GitHub Actions. Returns at once; the work runs in the background.
+    ?force=true rewrites this week's headlines; ?program=AiCE does a single program (for testing)."""
+    programs = [program] if program else HEADLINE_PROGRAMS
+    if program and program not in HEADLINE_PROGRAMS:
+        raise HTTPException(status_code=400, detail="Unknown program")
+    week_start = week_start_utc()
+    background_tasks.add_task(run_headline_job, programs, week_start, force)
+    return {"status": "processing", "week_start": week_start, "programs": len(programs)}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  SECTION 4 — HEALTH
 # ══════════════════════════════════════════════════════════════════════════════
 
