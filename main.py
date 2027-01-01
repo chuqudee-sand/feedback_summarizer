@@ -500,7 +500,6 @@ OPEN_TEXT_COLUMNS = {
         "additional_feedback_text": "Additional feedback",
     },
     "eop": {
-        "unclear_aspects_text":             "Unclear aspects",
         "additional_feedback_text":         "Additional feedback",
         "missing_info_text":                "Missing information",
         "additional_support_resources_text": "Extra support or resources wanted",
