@@ -77,51 +77,86 @@ def zoom_get(path: str, token: str, params: dict = None) -> dict:
     return r.json()
 
 
-def detect_program(host_email: str, topic: str, cohost_emails: list[str] = None) -> str:
-    program = PROGRAM_EMAIL_MAP.get((host_email or "").strip().lower())
-    if not program and cohost_emails:
-        for c in cohost_emails:
-            program = PROGRAM_EMAIL_MAP.get((c or "").strip().lower())
-            if program:
-                print(f"[Zoom] Program from co-host: {c} → {program}")
-                break
-    if not program:
-        t = topic.lower()
-        if any(k in t for k in ["aice", "ai career", "tambali", "karibu"]):
-            program = "AiCE"
-        elif any(k in t for k in ["virtual assistant", "va c", "va cohort", "deep dive"]):
-            program = "Virtual Assistant"
-        elif any(k in t for k in ["professional foundations", "pro found"]):
-            program = "Professional Foundations"
-        else:
-            program = "AiCE"
-            print(f"[Zoom] WARNING: Could not detect program for host='{host_email}' topic='{topic}'. Defaulted to AiCE.")
-    return program
+# Fallback used only if the zoom_host_accounts table cannot be read.
+_STATIC_HOSTS = dict(PROGRAM_EMAIL_MAP)
+_HOST_CACHE = {"at": 0.0, "map": None}
+
+OTHER_EVENTS = "Other Community Events"   # events that belong to no single program
+
+# Explicit program names in an event title. Only used for hosts we do not know.
+TITLE_PROGRAM_KEYWORDS = [
+    ("Virtual Assistant",        ["virtual assistant"]),
+    ("Professional Foundations", ["professional foundations", "professional skills"]),
+    ("Data Analytics",           ["data analytics"]),
+    ("Data Science",             ["data science"]),
+    ("Data Engineering",         ["data engineering"]),
+    ("Content Creation",         ["content creation"]),
+    ("Graphic Design",           ["graphic design"]),
+    ("Freelancer Academy",       ["freelancer academy"]),
+    ("Founder Academy",          ["founder academy"]),
+    ("Cyber Security",           ["cyber security", "cybersecurity"]),
+    ("Software Engineering",     ["software engineering"]),
+    ("AiCE",                     ["aice", "ai career essentials"]),
+]
+
+# The shared data-programs account (alxdataprograms@) serves three programs.
+DATA_SCIENCE_HINTS = ["data science", "machine learning", "supervised", "python"]   # "supervised" also matches "unsupervised"
 
 
-def map_answer(question: str, answer: str) -> dict:
-    """Map a Zoom poll/survey question+answer to survey_events columns."""
-    q = question.lower().strip()
-    a = (answer or "").strip()
+def load_host_map() -> dict:
+    """{host email: program or None}. Read from the zoom_host_accounts table (cached 5 minutes).
+    A None program means the shared data-programs account."""
+    import time
+    if _HOST_CACHE["map"] is not None and time.time() - _HOST_CACHE["at"] < 300:
+        return _HOST_CACHE["map"]
+    try:
+        rows = supabase.table("zoom_host_accounts").select("host_email, program").execute().data or []
+        hosts = {(r["host_email"] or "").strip().lower(): r["program"] for r in rows}
+        if not hosts:
+            raise ValueError("zoom_host_accounts is empty")
+    except Exception as e:
+        print(f"[Zoom] WARNING: could not read zoom_host_accounts ({e}); using the built-in list")
+        return dict(_STATIC_HOSTS)
+    _HOST_CACHE.update({"at": time.time(), "map": hosts})
+    return hosts
 
-    if "how would you rate today" in q or "rate today's session" in q:
-        try:
-            val = int(str(a).strip()[0])
-            if 1 <= val <= 5:
-                return {"session_quality_csat": val}
-        except Exception:
-            pass
 
-    elif "understand the learning outcome" in q or "did you understand" in q:
-        return {"understood_outcomes": a.lower() in ["yes", "true", "1"]}
+def program_from_title(topic: str) -> Optional[str]:
+    t = (topic or "").lower()
+    for program, words in TITLE_PROGRAM_KEYWORDS:
+        if any(w in t for w in words):
+            return program
+    return None
 
-    elif "one thing that would" in q and "useful" in q:
-        return {"improvement_suggestion_text": a if a and a.lower() != "n/a" else None}
 
-    elif "module or topic" in q or "most challenging" in q or "find most challeng" in q:
-        return {"challenging_topic_text": a if a and a.lower() != "n/a" else None}
+def data_program_from_title(topic: str) -> str:
+    """Shared data account: Data Analytics by default."""
+    t = (topic or "").lower()
+    if "data engineering" in t:
+        return "Data Engineering"
+    if "data analytics" in t:
+        return "Data Analytics"
+    if any(w in t for w in DATA_SCIENCE_HINTS):
+        return "Data Science"
+    return "Data Analytics"
 
-    return {}
+
+def resolve_program(host_email: str, topic: str, cohost_emails: list = None) -> tuple:
+    """Always places a session: host account first, then co-hosts, then an explicit program name in
+    the title, otherwise 'Other Community Events'. -> (program, note)."""
+    hosts = load_host_map()
+    host = (host_email or "").strip().lower()
+    for raw in [host] + [(c or "").strip().lower() for c in (cohost_emails or [])]:
+        if not raw or raw not in hosts:
+            continue
+        program = hosts[raw] or data_program_from_title(topic)
+        if raw != host:
+            print(f"[Zoom] Program from co-host: {raw} -> {program}")
+        return program, None
+    guess = program_from_title(topic)
+    if guess:
+        return guess, None
+    return OTHER_EVENTS, None
 
 
 def process_pending_job(job: dict):
@@ -175,20 +210,8 @@ def process_pending_job(job: dict):
         except Exception as e:
             print(f"[Collector] Warning — participants fetch failed: {e}")
 
-        # ── 2. Detect program (now with co-host info available) ───────────────
-        program = job.get("program") or detect_program(host_email, topic, cohost_emails)
-
-        # Block unrecognised sessions — neither host nor co-host is a program account
-        if not job.get("program") and not any(
-            PROGRAM_EMAIL_MAP.get((e or "").lower()) for e in [host_email] + cohost_emails
-        ):
-            print(f"[Collector] Blocked job {job_id} — unrecognised host and co-hosts")
-            supabase.table("zoom_pending_jobs").update({
-                "status": "failed",
-                "error_message": f"Unrecognised host '{host_email}' — not a program account",
-                "processed_at": datetime.utcnow().isoformat(),
-            }).eq("id", job_id).execute()
-            return
+        # ── 2. Work out the program (host, then co-hosts, then title; otherwise 'Other Community Events') ──
+        program = job.get("program") or resolve_program(host_email, topic, cohost_emails)[0]
 
         print(f"[Collector] Program: {program} | Participants: {len(participant_map)}")
 
